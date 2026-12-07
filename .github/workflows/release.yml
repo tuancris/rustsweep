@@ -1,0 +1,99 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          grep -qx "## $version" CHANGELOG.md
+      - run: cargo test --locked
+      - name: Windows installer and portable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $binary = (Resolve-Path target/x86_64-pc-windows-msvc/release/rustsweep.exe).Path
+          Copy-Item $binary dist/rustsweep-windows-x64.exe
+          $iscc = Join-Path "${env:ProgramFiles(x86)}" 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup compiler not found' }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$version" "/DAppBinary=$binary" packaging/windows/RustSweep.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+      - name: macOS Universal DMG
+        if: runner.os == 'macOS'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmg-venv"
+          "$RUNNER_TEMP/dmg-venv/bin/python" -m pip install dmgbuild==1.6.7
+          DMGBUILD_BIN="$RUNNER_TEMP/dmg-venv/bin/dmgbuild" bash packaging/macos/build-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check assets
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          for asset in rustsweep-windows-x64-setup.exe rustsweep-windows-x64.exe rustsweep-macos-universal.dmg; do
+            test -s "$asset" || { echo "missing $asset"; exit 1; }
+          done
+          sha256sum -- *.exe *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## $version" '$0 == heading {found=1; next} found && /^## / {exit} found' CHANGELOG.md > notes.md
+          test -s notes.md
+          cat >> notes.md <<'NOTES'
+
+          ## Downloads
+
+          | File | Platform |
+          | --- | --- |
+          | `rustsweep-windows-x64-setup.exe` | Windows 10/11 x64 installer (per-user, no administrator rights; updates itself in place) |
+          | `rustsweep-windows-x64.exe` | Windows 10/11 x64 portable executable |
+          | `rustsweep-macos-universal.dmg` | macOS 11 or later, Apple silicon and Intel |
+          | `SHA256SUMS.txt` | SHA-256 checksums |
+
+          **macOS:** the app is ad-hoc signed, not notarized, so Gatekeeper blocks the first launch. Drag RustSweep to Applications, then either right-click it and choose **Open**, or allow it under **System Settings > Privacy & Security > Open Anyway**. Alternatively run `xattr -dr com.apple.quarantine /Applications/RustSweep.app`.
+
+          **Windows:** the executables are not code-signed, so SmartScreen may warn on first run. Choose **More info > Run anyway**.
+          NOTES
+          cat notes.md
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "RustSweep $GITHUB_REF_NAME" --notes-file notes.md
